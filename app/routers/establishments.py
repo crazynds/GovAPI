@@ -6,6 +6,8 @@ formatos publicos acontece toda aqui: `_serialize` na saida, `_apply_filters`
 na entrada. O contrato da API e o mesmo de quando as colunas eram texto.
 """
 
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Query as ORMQuery, Session
@@ -26,7 +28,12 @@ from app.models import (
     LegalNature,
 )
 from app.regions import UF_TO_REGION, uf_code, uf_name
-from app.schemas import AddressOut, EstablishmentOut, EstablishmentPage, EstablishmentStatsOut
+from app.schemas import (
+    AddressOut,
+    EstablishmentOut,
+    EstablishmentScanPage,
+    EstablishmentStatsOut,
+)
 
 router = APIRouter(prefix="/establishments", tags=["establishments"])
 
@@ -372,70 +379,175 @@ def _apply_filters(
     return query
 
 
-@router.get("", response_model=EstablishmentPage)
-def search(
-    cnae_codes: list[str] | None = Query(
+# Linhas examinadas por consulta de varredura. Cada bloco e uma faixa do
+# indice (municipality_id, cnpj) com o `@@` avaliado sobre um tsvector ja
+# guardado: dezenas de ms, independente do tamanho da cidade.
+SCAN_BLOCK = 20_000
+
+
+def _scan_places(db: Session, ufs: list[str], municipality_codes: list[str]) -> list[int]:
+    """`municipalities.id` do recorte, em ordem crescente (ordem da varredura)."""
+    if (not ufs) == (not municipality_codes):
+        raise HTTPException(
+            422, "Informe `uf` (uma ou mais) OU `municipality_code` (um ou mais), nunca os dois nem nenhum."
+        )
+
+    if municipality_codes:
+        ibge = []
+        for raw in municipality_codes:
+            digits = "".join(c for c in raw if c.isdigit())
+            if not digits:
+                raise HTTPException(422, f"Código IBGE de município inválido: {raw!r}")
+            ibge.append(int(digits))
+        rows = db.execute(
+            text("SELECT id FROM municipalities WHERE ibge_code = ANY(:v) ORDER BY id"), {"v": ibge}
+        )
+    else:
+        codes = []
+        for uf in ufs:
+            code = uf_code(uf)
+            if code is None:
+                raise HTTPException(422, f"UF desconhecida: {uf!r}")
+            codes.append(code)
+        rows = db.execute(
+            text("SELECT id FROM municipalities WHERE uf = ANY(:v) ORDER BY id"), {"v": codes}
+        )
+    return [r[0] for r in rows]
+
+
+def _parse_scan_cursor(cursor: str | None) -> tuple[int | None, int]:
+    if not cursor:
+        return None, 0
+    try:
+        place, cnpj = cursor.split(":")
+        return int(place), int(cnpj)
+    except ValueError as exc:
+        raise HTTPException(422, "Cursor inválido.") from exc
+
+
+@router.get("/scan", response_model=EstablishmentScanPage)
+def scan(
+    q: str | None = Query(
         None,
-        description="Códigos CNAE (principal ou secundário). Com vários, casa quem tem "
-                    "ao menos um deles.",
+        description="Texto livre: casa razão social, nome fantasia e a descrição dos CNAEs da "
+                    "empresa (ex: `clinica odontologica`). Todas as palavras precisam aparecer.",
     ),
-    uf: str | None = Query(
-        None, description="Sigla do estado, ex: RS. Exclusivo com `municipality_code`."
-    ),
-    municipality_code: str | None = Query(
-        None,
-        description="Código IBGE da cidade (7 dígitos). Exclusivo com `uf`. Um dos dois "
-                    "é obrigatório.",
-    ),
+    uf: list[str] | None = Query(None, description="Uma ou mais UFs. Exclusivo com `municipality_code`."),
+    municipality_code: list[str] | None = Query(None, description="Códigos IBGE. Exclusivo com `uf`."),
     is_mei: bool | None = Query(None),
     is_simples: bool | None = Query(None),
     is_headquarters: bool | None = Query(None),
     only_with_cellphone: bool = Query(True),
     only_with_email: bool = Query(False),
-    offset: int = Query(0, ge=0, description="Quantas linhas pular. Página seguinte: offset + limit."),
-    limit: int = Query(25, ge=1, le=200),
+    cursor: str | None = Query(None, description="`next_cursor` da resposta anterior."),
+    limit: int = Query(50, ge=1, le=200, description="Máximo de empresas nesta resposta."),
+    budget_ms: int = Query(3000, ge=100, le=10_000, description="Tempo máximo de varredura."),
     db: Session = Depends(get_db),
 ):
-    """Busca paginada por `offset`/`limit`. Não há `total` nem número de
-    páginas -- contá-los custaria uma varredura completa a cada request.
-    `has_more` diz se existe próxima página, e sai de graça (lê uma linha a
-    mais que o `limit`).
+    """Varredura incremental e com tempo limitado.
 
-    O recorte geográfico (`uf` ou `municipality_code`, exatamente um) é
-    obrigatório: é o que faz a busca entrar pelo índice em vez de varrer a
-    tabela, e é também o que torna o `OFFSET` viável -- ver `_apply_filters`.
+    Em vez de montar o conjunto inteiro antes de devolver a primeira linha
+    (o que estourava timeout em cidade grande), percorre as empresas dos
+    municípios do recorte em ordem de `(municipality_id, cnpj)`, em blocos de
+    `SCAN_BLOCK` linhas, aplicando os filtros linha a linha. Para quando juntar
+    `limit` empresas ou esgotar `budget_ms`, e devolve `next_cursor` para
+    continuar de onde parou. A resposta nunca depende do tamanho do recorte.
+    """
+    places = _scan_places(db, uf or [], municipality_code or [])
+    place_id, after = _parse_scan_cursor(cursor)
 
-    SEM `ORDER BY`. As linhas saem na ordem em que o índice
-    `(municipality_id, cnae, cnpj)` as entrega, que para um recorte de uma
-    cidade e um CNAE já é a ordem de `cnpj`. O banco não *garante* ordem sem
-    `ORDER BY`, e a consequência é real: se o plano mudar entre duas
-    requisições, uma página pode repetir ou pular linhas. O que segura isso
-    aqui é a propriedade da base -- `establishments` e `establishment_cnaes`
-    nunca são escritas em uso, só substituídas inteiras num RENAME atômico
-    (ver _build_final_table), então dentro de um mesmo snapshot a mesma query
-    tem o mesmo plano e a mesma ordem."""
-    query = _apply_filters(
-        db.query(Establishment),
-        cnae_codes=cnae_codes,
-        uf=uf,
-        municipality_code=municipality_code,
-        is_mei=is_mei,
-        is_simples=is_simples,
-        is_headquarters=is_headquarters,
-        only_with_cellphone=only_with_cellphone,
-        only_with_email=only_with_email,
-    )
+    index = 0
+    if place_id is not None:
+        # Se o municipio do cursor saiu do recorte (base reconstruida),
+        # recomeca do primeiro seguinte.
+        index = next((i for i, p in enumerate(places) if p >= place_id), len(places))
+        if index < len(places) and places[index] != place_id:
+            after = 0
 
-    # Uma linha a mais que o pedido: a existencia dela E a resposta de
-    # "tem proxima pagina?", sem contar nada. Ela nao vai pra resposta.
-    rows = query.offset(offset).limit(limit + 1).all()
-    has_more = len(rows) > limit
+    text_query = (q or "").strip()
 
-    return EstablishmentPage(
-        data=_serialize_many(db, rows[:limit]),
-        offset=offset,
-        limit=limit,
-        has_more=has_more,
+    db.execute(text("SET LOCAL statement_timeout = 15000"))
+    deadline = time.monotonic() + budget_ms / 1000
+    found: list[int] = []
+    examined = 0
+
+    while index < len(places) and len(found) < limit:
+        block = db.execute(
+            text(
+                """
+                WITH chunk AS MATERIALIZED (
+                    SELECT s.* FROM establishment_search s
+                    WHERE s.municipality_id = :place AND s.cnpj > :after
+                    ORDER BY s.cnpj LIMIT :block
+                ), q AS (
+                    SELECT CASE WHEN :q = '' THEN NULL
+                                ELSE websearch_to_tsquery('portuguese', f_unaccent(:q)) END AS tsq
+                )
+                SELECT
+                    (SELECT count(*) FROM chunk) AS n,
+                    (SELECT max(cnpj) FROM chunk) AS last_cnpj,
+                    coalesce((
+                        SELECT array_agg(c.cnpj ORDER BY c.cnpj)
+                        FROM chunk c, q
+                        WHERE (q.tsq IS NULL OR c.doc @@ q.tsq)
+                          AND (NOT :cell OR c.has_cellphone)
+                          AND (NOT :mail OR c.has_email)
+                          AND (CAST(:mei AS boolean) IS NULL OR c.is_mei = CAST(:mei AS boolean))
+                          AND (CAST(:simples AS boolean) IS NULL OR c.is_simples = CAST(:simples AS boolean))
+                          AND (CAST(:hq AS boolean) IS NULL OR c.is_headquarters = CAST(:hq AS boolean))
+                    ), '{}') AS hits
+                """
+            ),
+            {
+                "place": places[index],
+                "after": after,
+                "block": SCAN_BLOCK,
+                "q": text_query,
+                "cell": only_with_cellphone,
+                "mail": only_with_email,
+                "mei": is_mei,
+                "simples": is_simples,
+                "hq": is_headquarters,
+            },
+        ).mappings().one()
+
+        examined += block["n"]
+        hits: list[int] = list(block["hits"])
+        room = limit - len(found)
+
+        if len(hits) > room:
+            # Passou do limite no meio do bloco: o cursor para no ultimo item
+            # devolvido, entao o resto do bloco e reavaliado na proxima chamada.
+            found.extend(hits[:room])
+            after = hits[room - 1]
+            break
+
+        found.extend(hits)
+
+        if block["n"] < SCAN_BLOCK:
+            index += 1
+            after = 0
+        else:
+            after = block["last_cnpj"]
+
+        if time.monotonic() >= deadline:
+            break
+
+    exhausted = index >= len(places)
+    next_cursor = None if exhausted else f"{places[index]}:{after}"
+
+    rows = []
+    if found:
+        by_cnpj = {
+            e.cnpj: e for e in db.query(Establishment).filter(Establishment.cnpj.in_(found)).all()
+        }
+        rows = [by_cnpj[c] for c in found if c in by_cnpj]
+
+    return EstablishmentScanPage(
+        data=_serialize_many(db, rows),
+        examined=examined,
+        next_cursor=next_cursor,
+        exhausted=exhausted,
     )
 
 

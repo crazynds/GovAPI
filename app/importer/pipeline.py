@@ -318,6 +318,10 @@ class ImportPipeline:
 
         if self.run_build:
             _build_final_table(main_db, progress, self.period, self.display)
+            # Depende de establishments/establishment_cnaes ja trocados.
+            from app.search_index import build_search_table
+
+            build_search_table(main_db)
 
         _set_run(progress, period=self.period, status="success", message="importação concluída")
 

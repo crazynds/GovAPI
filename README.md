@@ -394,18 +394,20 @@ GET /partners/search?name=SILVA&limit=25&cursor=eyJ2IjoxLCJrIjpb...
 
 Keep following `next_cursor` until it comes back `null` — that's the last page.
 
-`/establishments` is the exception: it paginates by **`offset`/`limit`**.
+`/establishments/scan` is the exception: it is a **time-boxed scan** with an opaque cursor.
 
 ```
-GET /establishments?uf=PR&limit=25
-{ "data": [...], "offset": 0, "limit": 25, "has_more": true }
+GET /establishments/scan?q=clinica%20odontologica&uf=PR&limit=50
+{ "data": [...], "examined": 40000, "next_cursor": "1234:56789", "exhausted": false }
 
-GET /establishments?uf=PR&limit=25&offset=25
+GET /establishments/scan?q=clinica%20odontologica&uf=PR&limit=50&cursor=1234:56789
 ```
 
-It can afford `OFFSET` precisely because it *requires* a geographic slice (a city or a state),
-which caps how many rows exist to skip over — a few thousand, not tens of millions. `has_more`
-comes free by reading one row past the `limit`; there's still no `total`.
+Each call examines blocks of companies (in `(municipality_id, cnpj)` order) against the
+`establishment_search` full-text column until it has `limit` matches or `budget_ms` runs out,
+then returns where it stopped. `data` may be empty while `exhausted` is still `false`; keep
+calling with `next_cursor` until `exhausted` is `true`. A response never depends on how big the
+slice is, so it can't time out.
 
 There is deliberately **no `total` and no page count**. Producing them means running a
 `count()` over the whole result set on every request, which on a 70M+ row table costs the
@@ -422,13 +424,9 @@ it can cut the page — to know which company in Paraná has the highest `cellph
 has to look at every company in Paraná, and no `limit` saves you from that.
 
 The cursor endpoints order by primary key, which is free: the page comes out of a contiguous
-stretch of an index that already exists. `/establishments` issues **no `ORDER BY` at all** — rows
-arrive in whatever order the `(municipality_id, cnae, cnpj)` index hands them over, which for a
-single city and a single CNAE is already `cnpj` order. Be aware of what that costs: without an
-`ORDER BY`, the database guarantees no ordering, so a changed plan between two requests can make
-a page repeat or skip rows. What holds it stable here is a property of this database — the search
-tables are never written in place, only replaced wholesale by an atomic `RENAME` at the end of an
-import — so within one snapshot the same query keeps the same plan and the same order.
+stretch of an index that already exists. `/establishments/scan` walks the
+`(municipality_id, cnpj)` index in order and resumes from the cursor, so it needs no `ORDER BY`
+either.
 
 The one exception is `/addresses`: passing `lat`+`lon` (and `/addresses/nearby`) sorts by
 distance, because "nearest first" is the entire point of those. They pay for it, so use them
@@ -508,7 +506,7 @@ arbitrary slice.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/establishments` | Search companies. **Exactly one geographic slice is required**: `uf` (state abbreviation) *or* `municipality_code` (7-digit IBGE code) — never both, never neither, because it's what lets the search enter the index instead of scanning the table. Other filters: `cnae_codes` (matches the main CNAE or any secondary one; with several codes, matches companies having at least one of them), `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`; paginated via `offset`/`limit`, with `has_more` in the response (see [Pagination](#pagination)). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus human-readable labels for company size and registration status. |
+| `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **A geographic slice is required**: one or more `uf`, *or* one or more `municipality_code` (7-digit IBGE) — never both. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Time-boxed (`budget_ms`) and resumable via `cursor`; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
 | `GET` | `/establishments/by-cnpj` | Look up specific companies by CNPJ (`cnpjs=...`, repeatable). Accepts punctuation, a full CNPJ, or just the 8-position root. |
 | `GET` | `/establishments/stats` | Totals and breakdowns over the same filters as `/establishments`. Answered from a precomputed aggregate table rebuilt by the import, so it doesn't scan the 70M-row table at request time. Filters the aggregate doesn't carry (`municipality_code`, several `cnae_codes`) fall back to the full table and can be slow — for those, `include_breakdowns=true` is what makes it expensive. |
 | `GET` | `/cnaes/search-by-description` | Search CNAE codes by description (`words=...`, repeatable). |

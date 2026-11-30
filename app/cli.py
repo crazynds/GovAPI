@@ -247,6 +247,23 @@ def import_ceps_osm_command():
 IMPORT_ALL_PHASES = ["municipalities", "ceps", "ceps_osm", "cnpj", "ibge", "municipalities_geo"]
 
 
+@cli.command("build-search-index")
+def build_search_index_command():
+    """
+    Reconstrói `establishment_search` (razão social + fantasia + descrição dos
+    CNAEs, em tsvector) a partir do que já está em `establishments`. Não baixa
+    nada e não exige reimportar a Receita; roda também no fim do `import`.
+    """
+    from app.search_index import build_search_table
+
+    db = SessionLocal()
+    try:
+        build_search_table(db)
+        typer.echo("establishment_search reconstruída.")
+    finally:
+        db.close()
+
+
 @cli.command("import-all")
 def import_all():
     """

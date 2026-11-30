@@ -101,28 +101,19 @@ class PartnerPageOut(CursorPage):
     data: list[PartnerOut]
 
 
-class OffsetPage(BaseModel):
-    """Pagina de uma busca paginada por `offset`/`limit`.
+class EstablishmentScanPage(BaseModel):
+    """Resposta parcial de `/establishments/scan`.
 
-    So /establishments usa esta forma. Ela cabe ali porque a busca exige um
-    recorte geografico (cidade ou estado), e isso limita o conjunto a percorrer
-    -- o `OFFSET` faz o banco produzir e descartar `offset` linhas, o que e
-    barato sobre alguns milhares e nao seria sobre dezenas de milhoes. As
-    outras buscas continuam por cursor (`CursorPage`), onde o conjunto nao tem
-    esse teto.
-
-    Continua sem `total`/`last_page`, pelo mesmo motivo de sempre: contar exige
-    varrer o resultado inteiro. `has_more` responde a unica pergunta que a
-    paginacao precisa -- e sai de graca, lendo uma linha a mais que o `limit`.
+    A varredura e limitada por tempo, nao por resultado: `data` pode vir vazio
+    com `exhausted=False` (examinou um bloco sem achar nada). O cliente deve
+    chamar de novo com `next_cursor` ate `exhausted=True` ou ate juntar o
+    que precisa.
     """
 
-    offset: int
-    limit: int
-    has_more: bool
-
-
-class EstablishmentPage(OffsetPage):
     data: list[EstablishmentOut]
+    examined: int
+    next_cursor: str | None
+    exhausted: bool
 
 
 class AddressPageOut(CursorPage):
