@@ -397,11 +397,15 @@ Keep following `next_cursor` until it comes back `null` — that's the last page
 `/establishments/scan` is the exception: it is a **time-boxed scan** with an opaque cursor.
 
 ```
-GET /establishments/scan?q=clinica%20odontologica&uf=PR&limit=50
-{ "data": [...], "examined": 40000, "next_cursor": "1234:56789", "exhausted": false }
+GET /establishments/scan?q=clinica%20odontologica&municipality_code=4106902&limit=50
+{ "data": [...], "examined": 40000, "next_cursor": "56789", "exhausted": false }
 
-GET /establishments/scan?q=clinica%20odontologica&uf=PR&limit=50&cursor=1234:56789
+GET /establishments/scan?q=clinica%20odontologica&municipality_code=4106902&limit=50&cursor=56789
 ```
+
+It scans **one city per call** (`municipality_code` is required and single). To search a state,
+the client walks the cities itself (`/municipalities/search?uf=PR&limit=1000` lists them), which
+keeps every request small.
 
 Each call examines blocks of companies (in `(municipality_id, cnpj)` order) against the
 `establishment_search` full-text column until it has `limit` matches or `budget_ms` runs out,
@@ -439,10 +443,9 @@ company has one row there with a `tsvector` of its legal name, trade name and th
 of **all** its CNAEs (main and secondary), so a caller never has to know CNAE codes. It's built
 once per import (end of `_build_final_table`) or on demand with `build-search-index`.
 
-The scan walks the companies of each city of the slice, in `(municipality_id, cnpj)` order, in
-blocks of 20,000 rows, evaluating the text match per row. A state search is just that, city by
-city; the response reports `places_scanned` / `places_total` so a client can show progress. No
-GIN index: a GIN over tens of millions of documents would cost tens of GB and hours per import,
+The scan walks the companies of **one city**, in `(municipality_id, cnpj)` order, in blocks of
+20,000 rows, evaluating the text match per row. A state search is the client's job: it calls the
+scan city by city and can report progress itself. No GIN index: a GIN over tens of millions of documents would cost tens of GB and hours per import,
 and the bounded scan already covers the case.
 
 `establishment_cnaes` (one row per company and CNAE) is only read by primary key, to list the
@@ -467,7 +470,7 @@ arbitrary slice.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **A geographic slice is required**: one or more `uf`, *or* one or more `municipality_code` (7-digit IBGE) — never both. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Time-boxed (`budget_ms`) and resumable via `cursor`; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
+| `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **One city per call**: `municipality_code` (7-digit IBGE) is required. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Time-boxed (`budget_ms`) and resumable via `cursor`; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
 | `GET` | `/establishments/by-cnpj` | Look up specific companies by CNPJ (`cnpjs=...`, repeatable). Accepts punctuation, a full CNPJ, or just the 8-position root. |
 | `GET` | `/cnaes/search-by-description` | Search CNAE codes by description (`words=...`, repeatable). |
 | `GET` | `/cnaes/codes` | List all CNAE codes. |

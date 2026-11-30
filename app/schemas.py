@@ -106,19 +106,14 @@ class EstablishmentScanPage(BaseModel):
 
     A varredura e limitada por tempo, nao por resultado: `data` pode vir vazio
     com `exhausted=False` (examinou um bloco sem achar nada). O cliente deve
-    chamar de novo com `next_cursor` ate `exhausted=True` ou ate juntar o
-    que precisa.
+    chamar de novo com `next_cursor` ate `exhausted=True` (a cidade acabou) ou
+    ate juntar o que precisa. A varredura e sempre de UMA cidade.
     """
 
     data: list[EstablishmentOut]
     examined: int
     next_cursor: str | None
     exhausted: bool
-    # Progresso da varredura cidade por cidade: quantas cidades do recorte ja
-    # foram varridas por inteiro (a que esta em andamento nao conta) e quantas
-    # ha no total. Uma busca por UF percorre todas as cidades do estado.
-    places_scanned: int
-    places_total: int
 
 
 class AddressPageOut(CursorPage):

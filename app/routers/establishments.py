@@ -25,7 +25,7 @@ from app.models import (
     RegistrationStatusReason,
     LegalNature,
 )
-from app.regions import uf_code, uf_name
+from app.regions import uf_name
 from app.schemas import (
     AddressOut,
     EstablishmentOut,
@@ -248,42 +248,26 @@ def _serialize_many(db: Session, items: list[Establishment]) -> list[Establishme
 SCAN_BLOCK = 20_000
 
 
-def _scan_places(db: Session, ufs: list[str], municipality_codes: list[str]) -> list[int]:
-    """`municipalities.id` do recorte, em ordem crescente (ordem da varredura)."""
-    if (not ufs) == (not municipality_codes):
-        raise HTTPException(
-            422, "Informe `uf` (uma ou mais) OU `municipality_code` (um ou mais), nunca os dois nem nenhum."
-        )
+def _scan_place(db: Session, municipality_code: str) -> int:
+    """`municipalities.id` da cidade (codigo IBGE de 7 digitos)."""
+    digits = "".join(c for c in municipality_code if c.isdigit())
+    if not digits:
+        raise HTTPException(422, f"Código IBGE de município inválido: {municipality_code!r}")
 
-    if municipality_codes:
-        ibge = []
-        for raw in municipality_codes:
-            digits = "".join(c for c in raw if c.isdigit())
-            if not digits:
-                raise HTTPException(422, f"Código IBGE de município inválido: {raw!r}")
-            ibge.append(int(digits))
-        rows = db.execute(
-            text("SELECT id FROM municipalities WHERE ibge_code = ANY(:v) ORDER BY id"), {"v": ibge}
-        )
-    else:
-        codes = []
-        for uf in ufs:
-            code = uf_code(uf)
-            if code is None:
-                raise HTTPException(422, f"UF desconhecida: {uf!r}")
-            codes.append(code)
-        rows = db.execute(
-            text("SELECT id FROM municipalities WHERE uf = ANY(:v) ORDER BY id"), {"v": codes}
-        )
-    return [r[0] for r in rows]
+    place = db.execute(
+        text("SELECT id FROM municipalities WHERE ibge_code = :v"), {"v": int(digits)}
+    ).scalar()
+    if place is None:
+        raise HTTPException(404, f"Município não encontrado: {municipality_code!r}")
+    return place
 
 
-def _parse_scan_cursor(cursor: str | None) -> tuple[int | None, int]:
+def _parse_scan_cursor(cursor: str | None) -> int:
+    """O cursor e o ultimo `cnpj` examinado na cidade."""
     if not cursor:
-        return None, 0
+        return 0
     try:
-        place, cnpj = cursor.split(":")
-        return int(place), int(cnpj)
+        return int(cursor)
     except ValueError as exc:
         raise HTTPException(422, "Cursor inválido.") from exc
 
@@ -295,8 +279,11 @@ def scan(
         description="Texto livre: casa razão social, nome fantasia e a descrição dos CNAEs da "
                     "empresa (ex: `clinica odontologica`). Todas as palavras precisam aparecer.",
     ),
-    uf: list[str] | None = Query(None, description="Uma ou mais UFs. Exclusivo com `municipality_code`."),
-    municipality_code: list[str] | None = Query(None, description="Códigos IBGE. Exclusivo com `uf`."),
+    municipality_code: str = Query(
+        ...,
+        description="Código IBGE da cidade (7 dígitos). Obrigatório e único: a varredura é de UMA "
+                    "cidade por chamada. Para um estado, o cliente percorre as cidades.",
+    ),
     is_mei: bool | None = Query(None),
     is_simples: bool | None = Query(None),
     is_headquarters: bool | None = Query(None),
@@ -311,33 +298,28 @@ def scan(
     ),
     db: Session = Depends(get_db),
 ):
-    """Varredura incremental e com tempo limitado.
+    """Varredura incremental e com tempo limitado de UMA cidade.
 
-    Em vez de montar o conjunto inteiro antes de devolver a primeira linha
-    (o que estourava timeout em cidade grande), percorre as empresas dos
-    municípios do recorte em ordem de `(municipality_id, cnpj)`, em blocos de
-    `SCAN_BLOCK` linhas, aplicando os filtros linha a linha. Para quando juntar
-    `limit` empresas ou esgotar `budget_ms`, e devolve `next_cursor` para
-    continuar de onde parou. A resposta nunca depende do tamanho do recorte.
+    Percorre as empresas da cidade em ordem de `(municipality_id, cnpj)`, em
+    blocos de `SCAN_BLOCK` linhas, aplicando os filtros linha a linha. Para
+    quando juntar `limit` empresas, esgotar `budget_ms` ou acabar a cidade, e
+    devolve `next_cursor` (o ultimo cnpj examinado) para continuar de onde
+    parou; `exhausted=True` quando a cidade acabou.
+
+    Um estado e varrido pelo cliente, cidade por cidade: cada chamada mexe so
+    nas linhas de uma cidade, entao o custo por requisicao e limitado.
     """
-    places = _scan_places(db, uf or [], municipality_code or [])
-    place_id, after = _parse_scan_cursor(cursor)
-
-    index = 0
-    if place_id is not None:
-        # Se o municipio do cursor saiu do recorte (base reconstruida),
-        # recomeca do primeiro seguinte.
-        index = next((i for i, p in enumerate(places) if p >= place_id), len(places))
-        if index < len(places) and places[index] != place_id:
-            after = 0
+    place = _scan_place(db, municipality_code)
+    after = _parse_scan_cursor(cursor)
 
     text_query = (q or "").strip()
 
     deadline = time.monotonic() + budget_ms / 1000
     found: list[int] = []
     examined = 0
+    exhausted = False
 
-    while index < len(places) and len(found) < limit:
+    while len(found) < limit:
         block = db.execute(
             text(
                 """
@@ -365,7 +347,7 @@ def scan(
                 """
             ),
             {
-                "place": places[index],
+                "place": place,
                 "after": after,
                 "block": SCAN_BLOCK,
                 "q": text_query,
@@ -391,16 +373,15 @@ def scan(
         found.extend(hits)
 
         if block["n"] < SCAN_BLOCK:
-            index += 1
-            after = 0
-        else:
-            after = block["last_cnpj"]
+            exhausted = True
+            break
+
+        after = block["last_cnpj"]
 
         if time.monotonic() >= deadline:
             break
 
-    exhausted = index >= len(places)
-    next_cursor = None if exhausted else f"{places[index]}:{after}"
+    next_cursor = None if exhausted else str(after)
 
     rows = []
     if found:
@@ -414,8 +395,6 @@ def scan(
         examined=examined,
         next_cursor=next_cursor,
         exhausted=exhausted,
-        places_scanned=min(index, len(places)),
-        places_total=len(places),
     )
 
 

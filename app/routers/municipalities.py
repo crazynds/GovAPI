@@ -39,7 +39,9 @@ def search(
     name: str | None = Query(None),
     uf: list[str] | None = Query(None, description="Uma ou mais UFs, ex: ?uf=SP&uf=RJ"),
     region: str | None = Query(None, description="norte/nordeste/centro-oeste/sudeste/sul"),
-    limit: int = Query(10, ge=1, le=200),
+    # 1000 cobre qualquer UF inteira (MG, a maior, tem 853): quem varre um
+    # estado cidade por cidade (job de prospeccao) precisa da lista toda.
+    limit: int = Query(10, ge=1, le=1000),
     db: Session = Depends(get_db),
 ):
     query = db.query(Municipality)
