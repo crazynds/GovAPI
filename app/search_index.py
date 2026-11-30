@@ -8,9 +8,14 @@ cliente precisar saber codigo de CNAE nenhum.
 
 Custo de montar e pago UMA vez por import. A leitura nao usa GIN: o indice
 `(municipality_id, cnpj)` entrega as empresas de uma cidade em ordem de cnpj e
-a rota `/establishments/scan` avalia o `@@` por lote, com orcamento de tempo
-(ver o router). Um GIN sobre dezenas de milhoes de documentos custaria dezenas
-de GB e horas a cada import, e so ajudaria o caso que o scan ja cobre.
+a rota `/establishments/scan` avalia o `@@` em fluxo (ver o router). Um GIN
+sobre dezenas de milhoes de documentos custaria dezenas de GB e horas a cada
+import, e so ajudaria o caso que o scan ja cobre.
+
+A tabela e gravada FISICAMENTE ordenada por (municipality_id, cnpj): as linhas
+de uma cidade ficam em paginas vizinhas, entao o scan le em sequencia. Sem isso
+elas ficariam espalhadas pelo arquivo (na ordem de `establishments`) e cada
+bloco viraria milhares de leituras aleatorias no HD.
 """
 import logging
 import time
@@ -49,6 +54,12 @@ def build_search_table(db: Session) -> None:
         )
     """))
     db.execute(text("ALTER TABLE establishment_search_new SET (fillfactor = 100)"))
+    # Estagio: recebe as linhas na ordem de `cnpj`, a mesma em que
+    # `establishments` e `establishment_cnaes` sao lidas (PK), entao o LATERAL
+    # abaixo anda quase em sequencia. Ordenar ja aqui por cidade quebraria isso
+    # e viraria dezenas de milhoes de leituras aleatorias no HD.
+    db.execute(text("DROP TABLE IF EXISTS establishment_search_stage"))
+    db.execute(text("CREATE UNLOGGED TABLE establishment_search_stage (LIKE establishment_search_new)"))
     db.commit()
 
     # As descricoes dos CNAEs sao ~1.3k linhas: viram um mapa {int -> texto}
@@ -64,7 +75,7 @@ def build_search_table(db: Session) -> None:
     db.execute(text("ANALYZE cnae_search_text"))
 
     db.execute(text(f"""
-        INSERT INTO establishment_search_new
+        INSERT INTO establishment_search_stage
             (cnpj, municipality_id, has_cellphone, has_email, is_mei, is_simples,
              is_headquarters, doc)
         SELECT
@@ -89,7 +100,22 @@ def build_search_table(db: Session) -> None:
         ) c ON true
     """))
     db.commit()
-    logger.info("establishment_search_new carregada em %.1fs", time.monotonic() - t0)
+    logger.info("establishment_search_stage carregada em %.1fs", time.monotonic() - t0)
+
+    # Segunda passada: grava a tabela final ja ordenada por (cidade, cnpj). As
+    # linhas de uma cidade ficam contiguas no arquivo, entao um bloco de 20.000
+    # linhas do scan le paginas vizinhas (sequencial) em vez de espalhadas pelo
+    # HD. O sort e externo (spill em disco, sequencial) e `work_mem` alto so
+    # nesta sessao reduz o numero de passadas.
+    db.execute(text("SET work_mem = '1GB'"))
+    db.execute(text("""
+        INSERT INTO establishment_search_new
+        SELECT * FROM establishment_search_stage
+        ORDER BY municipality_id, cnpj
+    """))
+    db.execute(text("DROP TABLE establishment_search_stage"))
+    db.commit()
+    logger.info("establishment_search_new ordenada em %.1fs", time.monotonic() - t0)
 
     db.execute(text(
         "CREATE INDEX ix_establishment_search_new_municipality_cnpj "
