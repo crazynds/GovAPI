@@ -109,6 +109,8 @@ def run_migrations_online() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        # Migration pode ser um CREATE INDEX demorado: sem o teto padrao do banco.
+        connect_args={"options": "-c statement_timeout=0"},
     )
 
     with connectable.connect() as connection:

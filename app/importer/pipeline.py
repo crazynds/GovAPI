@@ -46,7 +46,6 @@ from app.db import Base, SessionLocal
 from app.importer import client
 from app.importer import municipalities as municipalities_bootstrap
 from app.importer.csv_reader import read_csv
-from app import stats_rollup
 from app.importer.progress import ProgressDisplay, human_bytes, log_through
 from app.importer.rows import GROUP_SPECS, Counters
 from app.models import (
@@ -888,16 +887,12 @@ DEFERRED_INDEXES = [
     ("ix_establishments_cep", "(cep)", "cep IS NOT NULL", None),
 ]
 
-# Indice da relacao N:N empresa-CNAE (ver models.EstablishmentCnae). Mesma
-# logica de adiar: a tabela e maior que `establishments` (uma linha por CNAE da
-# empresa, nao por empresa) e cria o indice depois do bulk load.
-CNAES_DEFERRED_INDEXES = [
-    # UM indice, e ele e a busca inteira: `municipality_id` lider porque toda
-    # busca entra por lugar (cidade `= id`, ou estado -> `IN (as cidades da
-    # UF)`), `cnae` como segundo predicado de igualdade, `cnpj` no fim pra
-    # saida sair ordenada dentro de cada cidade.
-    ("ix_establishment_cnaes_municipality_cnae_cnpj", "(municipality_id, cnae, cnpj)", None, None),
-]
+# Indices adiados da relacao N:N empresa-CNAE (ver models.EstablishmentCnae).
+# Nenhum: a busca saiu daqui (hoje e `establishment_search`) e a leitura que
+# sobrou -- os CNAEs secundarios das empresas de uma pagina -- usa so a PK
+# (cnpj, cnae). O indice (municipality_id, cnae, cnpj) era o mais caro do import
+# (uma linha por CNAE da empresa) e nao servia mais a nenhuma consulta.
+CNAES_DEFERRED_INDEXES: list[tuple[str, str, str | None, str | None]] = []
 
 PARTNERS_DEFERRED_INDEXES = [
     ("ix_partners_cnpj_root", "(cnpj_root)", None, None),
@@ -1521,32 +1516,6 @@ def _build_final_table(db: Session, progress: Session, period: str, display: Pro
     db.execute(text("ALTER TABLE establishment_cnaes_new SET LOGGED"))
     db.commit()
 
-    # Agregado de /establishments/stats, montado do MESMO snapshot e trocado no
-    # mesmo swap -- e isso que garante que ele nunca discorda da tabela. Uma
-    # varredura de establishments_new, aqui onde ela ainda esta quente.
-    _set_step(progress, "build", period=period, group="build", status="running", message="agregado de stats")
-    display.set(slot, "  build: agregado de stats")
-    db.execute(text(f"DROP TABLE IF EXISTS {stats_rollup.TABLE}_new"))
-    db.execute(text(stats_rollup.create_sql(f"{stats_rollup.TABLE}_new")))
-    db.execute(text(stats_rollup.build_sql(f"{stats_rollup.TABLE}_new", "establishments_new")))
-    for statement in stats_rollup.index_sql(f"{stats_rollup.TABLE}_new", "_new"):
-        db.execute(text(statement))
-    db.commit()
-
-    # Segundo agregado, por CNAE principal-ou-secundario. Passada separada
-    # porque o grao e uma linha por (empresa, CNAE) -- nao da pra sair do mesmo
-    # GROUP BY do agregado acima. Sai do join com a tabela N:N.
-    _set_step(progress, "build", period=period, group="build", status="running", message="agregado de stats por CNAE")
-    display.set(slot, "  build: agregado de stats por CNAE")
-    db.execute(text(f"DROP TABLE IF EXISTS {stats_rollup.CNAE_TABLE}_new"))
-    db.execute(text(stats_rollup.cnae_create_sql(f"{stats_rollup.CNAE_TABLE}_new")))
-    db.execute(text(stats_rollup.cnae_build_sql(
-        f"{stats_rollup.CNAE_TABLE}_new", "establishments_new", "establishment_cnaes_new",
-    )))
-    for statement in stats_rollup.cnae_index_sql(f"{stats_rollup.CNAE_TABLE}_new", "_new"):
-        db.execute(text(statement))
-    db.commit()
-
     display.set(slot, "  build: swap atômico")
     db.execute(text("ALTER TABLE establishments RENAME TO establishments_old"))
     db.execute(text("ALTER TABLE establishments_new RENAME TO establishments"))
@@ -1572,21 +1541,6 @@ def _build_final_table(db: Session, progress: Session, period: str, display: Pro
         "ALTER INDEX establishment_cnaes_new_pkey RENAME TO establishment_cnaes_pkey"
     ))
 
-    # O agregado entra no mesmo RENAME: as duas tabelas viram visiveis juntas,
-    # entao nao existe instante em que /stats responda sobre um snapshot e
-    # /establishments sobre outro.
-    for table, indexes in (
-        (stats_rollup.TABLE, stats_rollup.INDEXES),
-        (stats_rollup.CNAE_TABLE, stats_rollup.CNAE_INDEXES),
-    ):
-        db.execute(text(f"DROP TABLE IF EXISTS {table}_old"))
-        db.execute(text(f"ALTER TABLE IF EXISTS {table} RENAME TO {table}_old"))
-        db.execute(text(f"ALTER TABLE {table}_new RENAME TO {table}"))
-        db.execute(text(f"DROP TABLE IF EXISTS {table}_old"))
-        for name, _cols in indexes:
-            db.execute(text(f'ALTER INDEX "{name}_new" RENAME TO "{name}"'))
-        db.execute(text(f"ALTER INDEX {table}_new_pkey RENAME TO {table}_pkey"))
-
     db.execute(text("TRUNCATE TABLE companies_staging, simples_staging, establishments_staging"))
     db.execute(text("DELETE FROM import_files WHERE period = :period"), {"period": period})
     db.commit()
@@ -1600,8 +1554,6 @@ def _build_final_table(db: Session, progress: Session, period: str, display: Pro
     _set_step(progress, "build", period=period, group="build", status="running", message="ANALYZE establishments")
     db.execute(text("ANALYZE establishments"))
     db.execute(text("ANALYZE establishment_cnaes"))
-    db.execute(text(f"ANALYZE {stats_rollup.TABLE}"))
-    db.execute(text(f"ANALYZE {stats_rollup.CNAE_TABLE}"))
     db.commit()
 
     display.set(slot, "")

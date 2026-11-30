@@ -2,17 +2,18 @@
 
 O banco guarda tudo em tipo numerico compacto (CNPJ em base 36, CNAE/UF/porte
 como inteiro, telefone sem o +55 -- ver app/models.py). A traducao pros
-formatos publicos acontece toda aqui: `_serialize` na saida, `_apply_filters`
-na entrada. O contrato da API e o mesmo de quando as colunas eram texto.
+formatos publicos acontece toda aqui: `_serialize` na saida. O contrato da API
+e o mesmo de quando as colunas eram texto.
+
+A busca e `/scan` (texto livre sobre `establishment_search`); `/by-cnpj` e a
+consulta direta por CNPJ.
 """
 
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func
-from sqlalchemy.orm import Query as ORMQuery, Session
-
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app import ceps as ceps_codec
 from app import cnpj as cnpj_codec
@@ -21,18 +22,14 @@ from app.models import (
     Cnae,
     Establishment,
     EstablishmentCnae,
-    EstablishmentCnaeStats as C,
-    EstablishmentStats as S,
     RegistrationStatusReason,
-    Municipality,
     LegalNature,
 )
-from app.regions import UF_TO_REGION, uf_code, uf_name
+from app.regions import uf_code, uf_name
 from app.schemas import (
     AddressOut,
     EstablishmentOut,
     EstablishmentScanPage,
-    EstablishmentStatsOut,
 )
 
 router = APIRouter(prefix="/establishments", tags=["establishments"])
@@ -61,16 +58,6 @@ STATUS_LABELS = {
 def _code(value: int | None, width: int = 2) -> str | None:
     """Codigo numerico -> a string com zero a esquerda que a API sempre expos."""
     return f"{value:0{width}d}" if value is not None else None
-
-
-def _cnae_codes_to_int(values: list[str]) -> list[int]:
-    codes = []
-    for raw in values:
-        digits = "".join(c for c in raw if c.isdigit())
-        if not digits:
-            raise HTTPException(422, f"Código CNAE inválido: {raw!r}")
-        codes.append(int(digits))
-    return codes
 
 
 # Largura do `code` nas tabelas de referencia, que continuam em texto (sao de
@@ -255,130 +242,6 @@ def _serialize_many(db: Session, items: list[Establishment]) -> list[Establishme
     ]
 
 
-def _resolve_place(uf: str | None, municipality_code: str | None) -> tuple[str, int]:
-    """Valida o recorte geografico e devolve (tipo, valor ja em numero).
-
-    Exatamente um dos dois, nunca nenhum e nunca os dois.
-
-    OBRIGATORIO porque o unico indice de `establishment_cnaes` comeca em
-    `municipality_id` (ver models.EstablishmentCnae): sem cidade nem estado no
-    WHERE nao ha prefixo pra usar e a busca viraria uma varredura da tabela
-    inteira -- exatamente o caso que essa rota existe pra nao ter.
-
-    EXCLUSIVO porque um recorte ja contem o outro. Aceitar os dois juntos so
-    criaria a combinacao que se contradiz (cidade fora do estado), que devolve
-    vazio sem erro nenhum -- e um jeito calado de a busca parecer quebrada.
-    """
-    if (uf is None) == (municipality_code is None):
-        raise HTTPException(
-            422,
-            "Informe exatamente um recorte geográfico: `uf` OU `municipality_code` "
-            "(código IBGE da cidade) -- nunca os dois, nunca nenhum.",
-        )
-
-    if municipality_code is not None:
-        digits = "".join(c for c in municipality_code if c.isdigit())
-        if not digits:
-            raise HTTPException(422, f"Código IBGE de município inválido: {municipality_code!r}")
-        return "municipality", int(digits)
-
-    code = uf_code(uf)
-    if code is None:
-        raise HTTPException(422, f"UF desconhecida: {uf!r}")
-    return "uf", code
-
-
-def _apply_filters(
-    query: ORMQuery,
-    *,
-    cnae_codes: list[str] | None,
-    uf: str | None,
-    municipality_code: str | None,
-    is_mei: bool | None,
-    is_simples: bool | None,
-    is_headquarters: bool | None,
-    only_with_cellphone: bool,
-    only_with_email: bool,
-) -> ORMQuery:
-    """A busca inteira, numa forma so:
-
-        SELECT establishments.* FROM establishment_cnaes
-        JOIN establishments ON establishment_cnaes.cnpj = establishments.cnpj
-        JOIN municipalities ON municipalities.id = establishment_cnaes.municipality_id
-        WHERE cnae IN (?) AND municipalities.ibge_code = ?   -- ou .uf = ?
-          AND has_cellphone = ?
-        ORDER BY cnpj LIMIT ?
-
-    A ENTRADA e `establishment_cnaes`, nao `establishments`. E a inversao que
-    faz essa rota funcionar: a tabela N:N tem `(municipality_id, cnae, cnpj)`
-    num indice so, entao lugar e CNAE sao igualdade nas duas primeiras colunas
-    e o corte sai de uma faixa continua do indice. `establishments` entra
-    depois, pela PK, uma linha por resultado da pagina.
-
-    Era ao contrario, e por isso dava timeout: a query saia de `establishments`
-    com `cnpj IN (subquery)` mais `municipality_id`/`uf` repetidos no WHERE de
-    fora. Com `ORDER BY cnpj LIMIT 25` e sem indice de `municipality_id`
-    naquela tabela, o planner varria a PK em ordem de `cnpj` NACIONAL filtrando
-    linha a linha ate juntar 25 de uma cidade -- dezenas de milhoes de linhas
-    pra devolver 25.
-
-    A UF vem de `municipalities`, nao de uma copia aqui: sao ~5.570 linhas, o
-    join custa um hash, e o estado vira uma faixa por municipio no mesmo
-    indice.
-
-    Os filtros que sobraram de `establishments` (MEI, Simples, matriz, email)
-    nao tem indice e nao precisam: eles rodam por linha sobre o punhado que o
-    join ja selecionou.
-    """
-    kind, place = _resolve_place(uf, municipality_code)
-
-    query = query.join(
-        EstablishmentCnae, EstablishmentCnae.cnpj == Establishment.cnpj
-    ).join(
-        Municipality, Municipality.id == EstablishmentCnae.municipality_id
-    )
-
-    if kind == "municipality":
-        query = query.filter(Municipality.ibge_code == place)
-    else:
-        query = query.filter(Municipality.uf == place)
-
-    if cnae_codes:
-        query = query.filter(EstablishmentCnae.cnae.in_(_cnae_codes_to_int(cnae_codes)))
-
-    if only_with_cellphone:
-        # A copia da tabela N:N, e nao `establishments.cellphone IS NOT NULL`:
-        # e o mesmo predicado (a coluna e essa comparacao, materializada no
-        # import) resolvido do lado que a busca ja esta varrendo.
-        query = query.filter(EstablishmentCnae.has_cellphone)
-
-    # Uma empresa tem uma linha na N:N por CNAE distinto -- todas com o mesmo
-    # `municipality_id`. Sem isto, uma busca por cidade devolveria a mesma
-    # empresa uma vez por CNAE dela, e uma busca por dois CNAEs devolveria
-    # duas vezes quem tem os dois.
-    #
-    # DISTINCT ON e nao DISTINCT: o segundo compara a linha inteira (inclusive
-    # o JSONB de `address`), o primeiro para no `cnpj`. Sem ORDER BY o Postgres
-    # aceita e escolhe uma linha arbitraria de cada grupo -- e aqui tanto faz
-    # qual: todas trazem a MESMA linha de `establishments`, so diferem no CNAE
-    # que casou, que nao vai pra resposta.
-    query = query.distinct(EstablishmentCnae.cnpj)
-
-    if is_mei is not None:
-        query = query.filter(Establishment.is_mei == is_mei)
-
-    if is_simples is not None:
-        query = query.filter(Establishment.is_simples == is_simples)
-
-    if is_headquarters is not None:
-        query = query.filter(Establishment.is_headquarters == is_headquarters)
-
-    if only_with_email:
-        query = query.filter(Establishment.email.isnot(None))
-
-    return query
-
-
 # Linhas examinadas por consulta de varredura. Cada bloco e uma faixa do
 # indice (municipality_id, cnpj) com o `@@` avaliado sobre um tsvector ja
 # guardado: dezenas de ms, independente do tamanho da cidade.
@@ -441,7 +304,11 @@ def scan(
     only_with_email: bool = Query(False),
     cursor: str | None = Query(None, description="`next_cursor` da resposta anterior."),
     limit: int = Query(50, ge=1, le=200, description="Máximo de empresas nesta resposta."),
-    budget_ms: int = Query(3000, ge=100, le=10_000, description="Tempo máximo de varredura."),
+    budget_ms: int = Query(
+        3000, ge=100, le=285_000,
+        description="Tempo máximo de varredura. A chamada volta antes se juntar `limit` empresas. "
+                    "O teto fica abaixo dos 5 minutos de `APP_API_STATEMENT_TIMEOUT_MS`.",
+    ),
     db: Session = Depends(get_db),
 ):
     """Varredura incremental e com tempo limitado.
@@ -466,7 +333,6 @@ def scan(
 
     text_query = (q or "").strip()
 
-    db.execute(text("SET LOCAL statement_timeout = 15000"))
     deadline = time.monotonic() + budget_ms / 1000
     found: list[int] = []
     examined = 0
@@ -548,6 +414,8 @@ def scan(
         examined=examined,
         next_cursor=next_cursor,
         exhausted=exhausted,
+        places_scanned=min(index, len(places)),
+        places_total=len(places),
     )
 
 
@@ -571,202 +439,3 @@ def by_cnpjs(
     return _serialize_many(db, query.all())
 
 
-def _measure_columns(model, only_with_cellphone: bool, only_with_email: bool):
-    """Quais medidas do agregado respondem (total, com_celular, com_email).
-
-    `only_with_*` nao filtra linha no agregado: a linha nao e uma empresa, e um
-    balde com contagens. Restringir a populacao e trocar QUAL medida faz o
-    papel de cada numero.
-
-    Pedindo so quem tem celular, o total passa a ser `with_cellphone`, e
-    "quantos desses tem email" e a intersecao -- nao `with_email`, que conta
-    tambem quem tem email e nao tem celular. Era exatamente esse cruzamento que
-    faltava no agregado, e por isso `only_with_cellphone` caia na tabela grande
-    antes de `with_cellphone_and_email` existir.
-    """
-    if only_with_cellphone and only_with_email:
-        both = model.with_cellphone_and_email
-        return both, both, both
-    if only_with_cellphone:
-        return model.with_cellphone, model.with_cellphone, model.with_cellphone_and_email
-    if only_with_email:
-        return model.with_email, model.with_cellphone_and_email, model.with_email
-    return model.total, model.with_cellphone, model.with_email
-
-
-def _rollup_query(
-    db: Session,
-    model,
-    *,
-    uf_code_value: int | None,
-    is_mei: bool | None,
-    is_simples: bool | None,
-    is_headquarters: bool | None,
-):
-    """Os filtros de /stats aplicados a um dos agregados.
-
-    Serve os dois (`EstablishmentStats` e `EstablishmentCnaeStats`): as
-    dimensoes que interessam aqui existem com o mesmo nome nas duas. So os
-    filtros que o agregado carrega chegam aqui -- quem decide e `uncovered`.
-    """
-    S = model
-    query = db.query(model)
-
-    if uf_code_value is not None:
-        query = query.filter(S.uf == uf_code_value)
-    if is_mei is not None:
-        query = query.filter(S.is_mei.is_(is_mei))
-    if is_simples is not None:
-        query = query.filter(S.is_simples.is_(is_simples))
-    if is_headquarters is not None:
-        query = query.filter(S.is_headquarters.is_(is_headquarters))
-
-    return query
-
-
-@router.get("/stats", response_model=EstablishmentStatsOut)
-def stats(
-    cnae_codes: list[str] | None = Query(None),
-    uf: str | None = Query(None, description="Sigla do estado. Exclusivo com `municipality_code`."),
-    municipality_code: str | None = Query(None, description="Código IBGE da cidade. Exclusivo com `uf`."),
-    is_mei: bool | None = Query(None),
-    is_simples: bool | None = Query(None),
-    is_headquarters: bool | None = Query(None),
-    only_with_cellphone: bool = Query(False),
-    only_with_email: bool = Query(False),
-    top_cnaes: int = Query(10, ge=1, le=50),
-    include_breakdowns: bool = Query(
-        False,
-        description="Inclui as distribuições por UF, porte e CNAE. Desligado por padrão: cada "
-                    "uma é um GROUP BY que precisa varrer todas as linhas que passam no filtro, "
-                    "e num recorte grande (uma UF inteira) isso não termina em tempo de request.",
-    ),
-    db: Session = Depends(get_db),
-):
-    """Agregações sobre o mesmo conjunto de filtros de `/establishments`:
-    total, distribuição por UF/região, por porte, e os CNAEs principais
-    mais frequentes -- útil pra dimensionar uma campanha antes de paginar
-    os resultados individuais."""
-    base = _apply_filters(
-        db.query(Establishment),
-        cnae_codes=cnae_codes,
-        uf=uf,
-        municipality_code=municipality_code,
-        is_mei=is_mei,
-        is_simples=is_simples,
-        is_headquarters=is_headquarters,
-        only_with_cellphone=only_with_cellphone,
-        only_with_email=only_with_email,
-    )
-
-    # `_apply_filters` ja validou (exatamente um dos dois, e a UF existe).
-    kind, place = _resolve_place(uf, municipality_code)
-    uf_code_value = place if kind == "uf" else None
-
-    # Um unico CNAE tem resposta exata no agregado por CNAE. Varios nao: uma
-    # empresa que tenha dois deles esta em dois baldes e a soma a contaria duas
-    # vezes -- ver models.EstablishmentCnaeStats.
-    single_cnae = None
-    if cnae_codes:
-        codes = _cnae_codes_to_int(cnae_codes)
-        if len(set(codes)) == 1:
-            single_cnae = codes[0]
-
-    # Filtros que agregado nenhum carrega -- ver models.EstablishmentStats.
-    # `municipality_code` nao e dimensao de nenhum dos dois agregados (o grao
-    # deles para na UF), entao busca por cidade sempre cai na tabela grande.
-    uncovered = bool(
-        uf_code_value is None
-        or (cnae_codes and single_cnae is None)
-        # Com filtro de CNAE o `top_cnaes` seria "os CNAEs principais de quem
-        # tem este CNAE", e `main_cnae` nao e dimensao do agregado por CNAE.
-        or (single_cnae is not None and include_breakdowns)
-    )
-
-    if uncovered:
-        total, with_cellphone, with_email = base.with_entities(
-            func.count(),
-            func.count().filter(Establishment.cellphone.isnot(None)),
-            func.count().filter(Establishment.email.isnot(None)),
-        ).one()
-        rows_source = None
-        measures = None
-    else:
-        model = C if single_cnae is not None else S
-        rollup = _rollup_query(
-            db, model, uf_code_value=uf_code_value,
-            is_mei=is_mei, is_simples=is_simples, is_headquarters=is_headquarters,
-        )
-        if single_cnae is not None:
-            rollup = rollup.filter(C.cnae == single_cnae)
-
-        measures = _measure_columns(model, only_with_cellphone, only_with_email)
-        total, with_cellphone, with_email = rollup.with_entities(
-            *(func.coalesce(func.sum(m), 0) for m in measures)
-        ).one()
-        rows_source = rollup
-
-    by_uf_rows: list = []
-    by_company_size_rows: list = []
-    by_main_cnae_rows: list = []
-
-    if include_breakdowns and rows_source is not None:
-        # Sempre o agregado principal (S): CNAE unico + breakdowns cai em
-        # `uncovered` la em cima, porque `main_cnae` nao e dimensao do agregado
-        # por CNAE. Se isso mudar, estas tres linhas precisam escolher o model.
-        #
-        # A medida agrupada e a MESMA que virou `total` -- agrupar `total`
-        # enquanto o total e `with_cellphone` faria as partes nao somarem o todo.
-        measure = measures[0]
-        by_uf_rows = rows_source.with_entities(S.uf, func.sum(measure)).group_by(S.uf).all()
-        by_company_size_rows = (
-            rows_source.with_entities(S.company_size, func.sum(measure))
-            .group_by(S.company_size).all()
-        )
-        by_main_cnae_rows = (
-            rows_source.with_entities(S.main_cnae, func.sum(measure))
-            .filter(S.main_cnae.isnot(None)).group_by(S.main_cnae).all()
-        )
-    elif include_breakdowns:
-        # Filtro nao coberto: GROUP BY na tabela grande, uma varredura cada.
-        # Sem ORDER BY no SQL -- ordenar e trabalho pras poucas linhas
-        # agregadas, feito em Python logo abaixo.
-        by_uf_rows = base.with_entities(Establishment.uf, func.count()).group_by(Establishment.uf).all()
-        by_company_size_rows = (
-            base.with_entities(Establishment.company_size, func.count())
-            .group_by(Establishment.company_size).all()
-        )
-        by_main_cnae_rows = (
-            base.with_entities(Establishment.main_cnae, func.count())
-            .filter(Establishment.main_cnae.isnot(None))
-            .group_by(Establishment.main_cnae).all()
-        )
-    elif uf_code_value is not None:
-        # Filtrando por uma UF so, `by_uf` e o proprio total -- sem consulta.
-        by_uf_rows = [(uf_code_value, total)]
-
-    # A ordenacao por contagem acontece aqui, sobre dezenas/centenas de linhas
-    # ja agregadas -- de graca, e sem pedir sort nenhum ao banco.
-    by_uf_rows = sorted(by_uf_rows, key=lambda r: r[1], reverse=True)
-    by_company_size_rows = sorted(by_company_size_rows, key=lambda r: r[1], reverse=True)
-    by_main_cnae_rows = sorted(by_main_cnae_rows, key=lambda r: r[1], reverse=True)[:top_cnaes]
-
-    # Os group_by devolvem os codigos numericos do banco -- decodifica aqui,
-    # nas poucas dezenas de linhas agregadas, nao nas 63M.
-    by_uf = {(uf_name(code) or "desconhecido"): count for code, count in by_uf_rows}
-
-    by_region: dict[str, int] = {}
-    for code, count in by_uf_rows:
-        region_key = UF_TO_REGION.get(uf_name(code), "desconhecida")
-        by_region[region_key] = by_region.get(region_key, 0) + count
-
-    cnae_width = CODE_WIDTHS["cnae"]
-    return EstablishmentStatsOut(
-        total=total,
-        with_cellphone=with_cellphone,
-        with_email=with_email,
-        by_uf=by_uf,
-        by_region=by_region,
-        by_company_size={(_code(size) or "desconhecido"): count for size, count in by_company_size_rows},
-        top_cnaes=[{"cnae_code": f"{code:0{cnae_width}d}", "total": count} for code, count in by_main_cnae_rows],
-    )

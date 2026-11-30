@@ -114,6 +114,11 @@ class EstablishmentScanPage(BaseModel):
     examined: int
     next_cursor: str | None
     exhausted: bool
+    # Progresso da varredura cidade por cidade: quantas cidades do recorte ja
+    # foram varridas por inteiro (a que esta em andamento nao conta) e quantas
+    # ha no total. Uma busca por UF percorre todas as cidades do estado.
+    places_scanned: int
+    places_total: int
 
 
 class AddressPageOut(CursorPage):
@@ -121,30 +126,6 @@ class AddressPageOut(CursorPage):
     # app/routers/addresses.py), com `exact`/`distance_km` a mais quando a
     # busca e por proximidade -- por isso dict e nao um model fixo.
     data: list[dict]
-
-
-class CnaeCountOut(BaseModel):
-    cnae_code: str
-    total: int
-
-
-class EstablishmentStatsOut(BaseModel):
-    """Agregações de /establishments/stats.
-
-    `by_uf`, `by_region`, `by_company_size` e `top_cnaes` vêm vazios a menos que
-    `include_breakdowns=true`: cada um é um GROUP BY que varre todas as linhas
-    do filtro, e num recorte grande isso não termina em tempo de request.
-    A exceção é `by_uf`/`by_region` quando se filtra por uma única UF -- aí a
-    resposta é o próprio total, sem consultar nada.
-    """
-
-    total: int
-    with_cellphone: int
-    with_email: int
-    by_uf: dict[str, int]
-    by_region: dict[str, int]
-    by_company_size: dict[str, int]
-    top_cnaes: list[CnaeCountOut]
 
 
 class CnaeOut(BaseModel):

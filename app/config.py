@@ -42,6 +42,18 @@ class Settings(BaseSettings):
     build_work_mem_mb: int = 512
     build_maintenance_work_mem_mb: int = 1024
 
+    # Teto de tempo (ms) de qualquer comando SQL disparado por uma requisicao
+    # da API. Sem ele, uma consulta cujo cliente ja desistiu (timeout HTTP)
+    # continua rodando no Postgres por horas, saturando o disco e travando
+    # DDL (DROP/ALTER) que espera o lock. Vale SO para a API: o import e o
+    # CLI usam outra engine, sem teto, porque um INSERT/CREATE INDEX de dezenas
+    # de milhoes de linhas leva horas de proposito. 0 desliga.
+    api_statement_timeout_ms: int = 300_000
+
+    # Conexao da API parada dentro de uma transacao (ex.: cliente caiu no meio)
+    # segura locks e impede o autovacuum; o Postgres a derruba depois disto.
+    api_idle_in_transaction_timeout_ms: int = 60_000
+
     # Chave usada para autenticar as rotas da API, enviada no header
     # `Authorization` (sem prefixo Bearer, direto o valor da chave).
     api_key: str = ""
@@ -63,6 +75,15 @@ class Settings(BaseSettings):
             f"postgresql+psycopg2://{user}:{password}"
             f"@{self.db_host}:{self.db_port}/{self.db_name}?client_encoding=utf8"
         )
+
+    @property
+    def import_database_url(self) -> str:
+        """Mesma URL, com `statement_timeout=0` na conexao.
+
+        Para quem abre a propria conexao a partir de uma URL (loader de CEP,
+        trava de migration) e precisa ficar fora do teto padrao do banco.
+        """
+        return self.database_url + "&options=-c%20statement_timeout%3D0"
 
 
 settings = Settings()

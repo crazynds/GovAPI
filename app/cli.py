@@ -486,7 +486,7 @@ def _import_ceps(source: str | None) -> None:
     db = SessionLocal()
     try:
         loader = DneLoader(
-            settings.database_url,
+            settings.import_database_url,
             dne_source=source,
             table_names={"cep_unificado": ceps.SCRATCH_TABLE},
         )

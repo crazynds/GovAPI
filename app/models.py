@@ -212,64 +212,25 @@ class Establishment(Base):
 class EstablishmentCnae(Base):
     """Relacao N:N entre estabelecimento e CNAE -- uma linha por (empresa, CNAE).
 
-    Substitui o par `main_cnae` + `secondary_cnaes` (array) como CAMINHO DE
-    BUSCA, e e por onde TODA busca entra -- `establishments` virou o lado
-    puxado pela PK, nao o lado varrido (ver _apply_filters no router).
-    `establishments.main_cnae` continua existindo, porque e dimensao do
-    agregado de /stats e sai em toda resposta.
+    Hoje so serve a LEITURA: os CNAEs secundarios das empresas de uma pagina de
+    resultado (`_secondary_cnaes` no router) e a fonte da descricao dos CNAEs
+    no texto de busca (ver app/search_index.py). A busca em si entra por
+    `establishment_search`. Por isso o unico indice e a PK (cnpj, cnae); o
+    indice por (municipality_id, cnae, cnpj) foi removido.
 
-    O filtro `?cnae_codes=` era `main_cnae = X OR secondary_cnaes && [X]`,
-    um OR entre um btree e um GIN que nao produz saida ordenada por `cnpj`.
-    Com `ORDER BY cnpj LIMIT n` o planner ou ordenava o conjunto filtrado
-    inteiro, ou (o que ele escolhia) varria a PK linha a linha filtrando --
-    a tabela toda, ~63M linhas, e timeout. Aqui o mesmo filtro e igualdade
-    numa coluna so.
+    "Secundario" e `cnae <> establishments.main_cnae`, deduzido na
+    serializacao -- a PK garante uma linha por CNAE DISTINTO.
 
-    `municipality_id` e `has_cellphone` sao COPIAS de `establishments`, de
-    proposito: sao os dois predicados que precisam estar DESTE lado pra faixa
-    do indice ja sair filtrada. `municipality_id` e a coluna lider do indice --
-    e o que garante que a busca comece por uma faixa da cidade em vez de varrer
-    a PK da tabela grande em ordem de `cnpj` nacional, que era o timeout real.
-
-    NAO ha copia de `uf`: o estado sai do join com `municipalities` (~5.570
-    linhas, um hash), que vira uma faixa por municipio no mesmo indice.
-    Tambem nao ha `is_main`: a PK garante uma linha por CNAE DISTINTO, entao
-    "e secundario" e `cnae <> establishments.main_cnae` -- deduzir na
-    serializacao das ~25 linhas da pagina sai mais barato que um booleano em
-    dezenas de milhoes de linhas.
-
-    Duplicar coluna normalmente e divida de manutencao, mas aqui nao ha update
-    possivel: as duas tabelas sao reconstruidas do zero a cada import e
-    trocadas no MESMO RENAME atomico (ver _build_final_table).
+    `municipality_id` e `has_cellphone` sobraram como copias de
+    `establishments` e nao sao lidas por nenhuma consulta; ficam so para nao
+    mexer no INSERT do import.
 
     Sem FOREIGN KEY pra `establishments`: as duas trocam de nome no mesmo swap,
     e uma FK entre elas so criaria ordem obrigatoria no RENAME em troca de
     garantia nenhuma (ambas saem do mesmo INSERT, do mesmo snapshot).
-
-    Ordem das colunas pelo mesmo motivo de `Establishment`: largura fixa
-    decrescente, sem padding de alinhamento.
     """
 
     __tablename__ = "establishment_cnaes"
-    __table_args__ = (
-        # UM indice, e ele e a busca inteira.
-        #
-        # `municipality_id` na frente porque toda busca entra por lugar: ou uma
-        # cidade (`= id`), ou um estado -- que a rota resolve pra
-        # `municipality_id IN (as cidades da UF)`, tambem igualdade na coluna
-        # lider. `cnae` em seguida, o outro predicado de igualdade. `cnpj` no
-        # fim mantem a saida ja ordenada DENTRO de cada cidade, que e o que o
-        # `ORDER BY cnpj LIMIT` da paginacao consome.
-        #
-        # O que isso custa, explicito: numa busca por estado o Postgres varre
-        # uma faixa por municipio e precisa ordenar antes do LIMIT -- nao ha
-        # mais um indice que entregue a UF inteira ja em ordem de `cnpj`. O
-        # custo passa a ser proporcional as linhas que casam (o resultado),
-        # nao mais a tabela toda; e a tabela toda era o caso real que dava
-        # timeout, quando o filtro de cidade ficava fora do indice e a pagina
-        # saia varrendo a PK de `establishments` em ordem de `cnpj` nacional.
-        Index("ix_establishment_cnaes_municipality_cnae_cnpj", "municipality_id", "cnae", "cnpj"),
-    )
 
     # (cnpj, cnae) e a chave natural e serve as duas coisas: garante que nao ha
     # linha repetida (o principal as vezes repete na lista de secundarios) e
@@ -292,101 +253,6 @@ class EstablishmentCnae(Base):
 # exatamente o que o retry do pipeline ja faria.
 def _staging() -> dict:
     return {"prefixes": ["UNLOGGED"]}
-
-
-class EstablishmentStats(Base):
-    """Agregado pre-calculado de `establishments`, pra /establishments/stats.
-
-    Existe por uma propriedade especifica desta base: `establishments` e
-    reconstruida inteira a cada import e NUNCA escrita enquanto esta em uso.
-    Nao ha invalidacao a fazer, nem risco de o agregado divergir dos dados no
-    meio do dia -- ele e montado do mesmo snapshot, no mesmo build, e trocado
-    no mesmo RENAME atomico (ver _build_final_table).
-
-    O grao sao as dimensoes de baixa cardinalidade que /stats filtra e agrupa;
-    as medidas sao contagens, entao a resposta e `sum()` sobre este agregado em
-    vez de `count()` sobre 72M linhas. Reduz de ~72M pra ~1-3M linhas.
-
-    NAO cobre todo filtro do endpoint: `name` (ILIKE), `opened_at`,
-    `municipality_codes` e CNAE secundario ficam de fora -- os tres primeiros por
-    cardinalidade, o ultimo porque uma empresa tem varios CNAEs e desnormalizar
-    contaria ela mais de uma vez (e o que `EstablishmentCnaeStats` resolve, pra
-    um codigo por consulta). Pedido que use qualquer um deles cai na tabela
-    grande; quem decide e `uncovered` no router.
-    """
-
-    __tablename__ = "establishments_stats"
-    __table_args__ = (
-        # A tabela e pequena o bastante pra varrer inteira, mas UF e o filtro
-        # mais comum de longe e corta 27x logo de cara.
-        Index("ix_establishments_stats_uf", "uf"),
-        Index("ix_establishments_stats_main_cnae", "main_cnae"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-
-    # Dimensoes -- mesmos codigos numericos de `establishments`, todas
-    # nullable pelos mesmos motivos que la.
-    uf: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    registration_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    company_size: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    main_cnae: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    is_mei: Mapped[bool] = mapped_column(Boolean)
-    is_simples: Mapped[bool] = mapped_column(Boolean)
-    is_headquarters: Mapped[bool] = mapped_column(Boolean)
-
-    # Medidas.
-    total: Mapped[int] = mapped_column(BigInteger)
-    with_cellphone: Mapped[int] = mapped_column(BigInteger)
-    with_email: Mapped[int] = mapped_column(BigInteger)
-    with_phone: Mapped[int] = mapped_column(BigInteger)
-    # A intersecao, e nao e derivavel das outras duas. Sem ela,
-    # `only_with_cellphone=true` nao tem resposta: restringir a populacao faz
-    # `with_email` significar "tem os dois".
-    with_cellphone_and_email: Mapped[int] = mapped_column(BigInteger)
-
-
-class EstablishmentCnaeStats(Base):
-    """Agregado por CNAE, contando o codigo como principal OU secundario.
-
-    Existe separado de `EstablishmentStats` porque o filtro `?cnae_codes=` casa
-    os dois, e uma empresa tem varios CNAEs: nao da pra ter principal e
-    secundario como uma dimensao so sem desnormalizar. Medido em producao --
-    CNAE 4781400 em PR: 240.771 como principal, 397.369 contando secundarios.
-    Ignorar o secundario subnotificaria 39,4%.
-
-    O grao e uma linha por (CNAE, dimensoes), com a empresa aparecendo em um
-    balde por CNAE distinto que ela tem. CONSEQUENCIA IMPORTANTE: os baldes NAO
-    podem ser somados entre CNAEs diferentes -- uma empresa com dois CNAEs esta
-    em dois baldes e seria contada duas vezes. Dentro de um unico `cnae` a soma
-    e exata, e e so assim que o router usa esta tabela (um codigo por consulta;
-    varios caem na tabela grande).
-
-    `main_cnae` nao e dimensao aqui de proposito: cruzar CNAE com CNAE
-    principal multiplicaria a cardinalidade por ~1300 sem uso claro.
-    """
-
-    __tablename__ = "establishments_cnae_stats"
-    __table_args__ = (
-        # CNAE na frente: e sempre igualdade, e e o que define a consulta.
-        Index("ix_establishments_cnae_stats_cnae_uf", "cnae", "uf"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-
-    cnae: Mapped[int] = mapped_column(Integer)
-    uf: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    registration_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    company_size: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    is_mei: Mapped[bool] = mapped_column(Boolean)
-    is_simples: Mapped[bool] = mapped_column(Boolean)
-    is_headquarters: Mapped[bool] = mapped_column(Boolean)
-
-    total: Mapped[int] = mapped_column(BigInteger)
-    with_cellphone: Mapped[int] = mapped_column(BigInteger)
-    with_email: Mapped[int] = mapped_column(BigInteger)
-    with_phone: Mapped[int] = mapped_column(BigInteger)
-    with_cellphone_and_email: Mapped[int] = mapped_column(BigInteger)
 
 
 class CompanyStaging(Base):

@@ -432,64 +432,25 @@ The one exception is `/addresses`: passing `lat`+`lon` (and `/addresses/nearby`)
 distance, because "nearest first" is the entire point of those. They pay for it, so use them
 only when you want proximity.
 
-### CNAE lookups
+### Company search
 
-A company has one main CNAE and any number of secondary ones, and `?cnae_codes=` matches
-either. That used to be stored as `main_cnae` plus a `secondary_cnaes integer[]` column, which
-made the filter `main_cnae = X OR secondary_cnaes && ARRAY[X]` — an `OR` between a btree and a
-GIN index, which produces no output ordered by `cnpj`. Combined with `ORDER BY cnpj LIMIT n`,
-the planner would walk the primary key filtering row by row, which on a selective slice
-(`?cnae_codes=6202300&uf=RS&only_with_cellphone=true`) means reading all 63M rows — a timeout.
+There is one search: `GET /establishments/scan`, free text over `establishment_search`. Each
+company has one row there with a `tsvector` of its legal name, trade name and the descriptions
+of **all** its CNAEs (main and secondary), so a caller never has to know CNAE codes. It's built
+once per import (end of `_build_final_table`) or on demand with `build-search-index`.
 
-The relation now lives in its own table, `establishment_cnaes`: one row per (company, CNAE),
-main and secondary alike. The filter becomes plain equality on one column.
-`establishments.main_cnae` stays — it's a dimension of the stats aggregate, it appears in every
-response, and it's what tells main from secondary on the way out (a row whose `cnae` differs
-from it *is* a secondary one), so no `is_main` flag is stored across tens of millions of rows.
+The scan walks the companies of each city of the slice, in `(municipality_id, cnpj)` order, in
+blocks of 20,000 rows, evaluating the text match per row. A state search is just that, city by
+city; the response reports `places_scanned` / `places_total` so a client can show progress. No
+GIN index: a GIN over tens of millions of documents would cost tens of GB and hours per import,
+and the bounded scan already covers the case.
 
-**That table is the entry point of every search** — `establishments` is the side pulled by
-primary key afterwards, one row per result on the page, not the side scanned. It carries a
-**copy** of `municipality_id` and a `has_cellphone` flag, and the search pushes both into it,
-so a single index `(municipality_id, cnae, cnpj)` answers place *and* activity from one
-contiguous range. State searches join `municipalities` (~5,570 rows, a hash) rather than
-keeping a second copy of `uf` here.
+`establishment_cnaes` (one row per company and CNAE) is only read by primary key, to list the
+secondary CNAEs of a page of results. `establishments.main_cnae` tells main from secondary on the
+way out: a row whose `cnae` differs from it *is* a secondary one.
 
-Getting this backwards is what caused a real production timeout: the query used to start from
-`establishments` with `cnpj IN (subquery)` and the city filter repeated in the outer `WHERE`.
-With `ORDER BY cnpj LIMIT 25` and no index on `establishments.municipality_id`, the planner
-walked the primary key in *nationwide* `cnpj` order, filtering row by row until it collected 25
-from one city — tens of millions of rows to return 25.
-
-Duplicating a column is normally a maintenance liability, but no update is possible here: both
-tables are rebuilt from scratch by the import and swapped in the *same* atomic `RENAME`.
-
-Passing several codes matches companies having **at least one** of them. There used to be a
-`cnae_match=all` ("has all of these") — it's gone: intersection can't be answered by merging
-index ranges, so it needed a `GROUP BY … HAVING count(*) = n` that reads every row of every
-code before the `LIMIT` can cut anything.
-
-### Precomputed stats
-
-`/establishments/stats` reads `establishments_stats`, an aggregate table keyed by state,
-registration status, company size, main CNAE and the MEI/Simples/headquarters flags, with the
-counts as measures. Summing a few million aggregate rows replaces counting 70M+ detail rows.
-
-This works because `establishments` is rebuilt wholesale by the import and never written to
-while it's being served: there is nothing to invalidate. The import builds the aggregate from
-the same snapshot and swaps it in the same atomic `RENAME`, so the two tables can never
-disagree — there's no moment where `/stats` answers about one snapshot and `/establishments`
-about another.
-
-A second table, `establishments_cnae_stats`, answers CNAE filters. It's keyed by CNAE with the
-code counted as main *or* secondary, which matters more than it sounds: for CNAE 4781400 in
-Paraná, 240,771 companies have it as their main activity and 397,369 have it at all — ignoring
-secondary CNAEs would undercount by 39%. A company appears in one bucket per distinct CNAE it
-has, so buckets can't be summed *across* CNAEs; within a single CNAE the sum is exact, and
-that's the only way it's used — **one CNAE per request**. Several CNAEs at once fall back.
-
-Requests using a filter neither aggregate carries — a city (`municipality_code`: the aggregates
-stop at state level), several CNAEs, or a CNAE together with `include_breakdowns` — fall back to
-the full table rather than return a fast wrong number, and can be slow.
+The API caps every SQL statement at 5 minutes (`APP_API_STATEMENT_TIMEOUT_MS`), so a query whose
+client gave up can't keep the disk busy for hours. The import and the CLI run uncapped.
 
 ### Text search
 
@@ -508,7 +469,6 @@ arbitrary slice.
 |---|---|---|
 | `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **A geographic slice is required**: one or more `uf`, *or* one or more `municipality_code` (7-digit IBGE) — never both. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Time-boxed (`budget_ms`) and resumable via `cursor`; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
 | `GET` | `/establishments/by-cnpj` | Look up specific companies by CNPJ (`cnpjs=...`, repeatable). Accepts punctuation, a full CNPJ, or just the 8-position root. |
-| `GET` | `/establishments/stats` | Totals and breakdowns over the same filters as `/establishments`. Answered from a precomputed aggregate table rebuilt by the import, so it doesn't scan the 70M-row table at request time. Filters the aggregate doesn't carry (`municipality_code`, several `cnae_codes`) fall back to the full table and can be slow — for those, `include_breakdowns=true` is what makes it expensive. |
 | `GET` | `/cnaes/search-by-description` | Search CNAE codes by description (`words=...`, repeatable). |
 | `GET` | `/cnaes/codes` | List all CNAE codes. |
 | `GET` | `/municipalities/search` | Search municipalities by `name`, `uf`, and/or `region`. Includes `population` and `area_km2` once `import-ibge` has run. |

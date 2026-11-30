@@ -35,7 +35,7 @@ def _connect_with_retry(engine):
 
 
 def run_migrations() -> None:
-    lock_engine = create_engine(settings.database_url)
+    lock_engine = create_engine(settings.import_database_url)
 
     # Conexão só pro lock, separada da que o Alembic usa pra rodar a
     # migração de verdade. Reusar a mesma conexão pro lock e pro upgrade()
