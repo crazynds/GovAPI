@@ -101,21 +101,6 @@ class PartnerPageOut(CursorPage):
     data: list[PartnerOut]
 
 
-class EstablishmentScanPage(BaseModel):
-    """Resposta parcial de `/establishments/scan`.
-
-    A varredura e limitada por tempo, nao por resultado: `data` pode vir vazio
-    com `exhausted=False` (examinou um bloco sem achar nada). O cliente deve
-    chamar de novo com `next_cursor` ate `exhausted=True` (a cidade acabou) ou
-    ate juntar o que precisa. A varredura e sempre de UMA cidade.
-    """
-
-    data: list[EstablishmentOut]
-    examined: int
-    next_cursor: str | None
-    exhausted: bool
-
-
 class AddressPageOut(CursorPage):
     # Linhas de `postal_codes` montadas em SQL direto (ver
     # app/routers/addresses.py), com `exact`/`distance_km` a mais quando a

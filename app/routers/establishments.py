@@ -9,15 +9,17 @@ A busca e `/scan` (texto livre sobre `establishment_search`); `/by-cnpj` e a
 consulta direta por CNPJ.
 """
 
+import json
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import ceps as ceps_codec
 from app import cnpj as cnpj_codec
-from app.db import get_db
+from app.db import ApiSessionLocal, get_db
 from app.models import (
     Cnae,
     Establishment,
@@ -29,7 +31,6 @@ from app.regions import uf_name
 from app.schemas import (
     AddressOut,
     EstablishmentOut,
-    EstablishmentScanPage,
 )
 
 router = APIRouter(prefix="/establishments", tags=["establishments"])
@@ -242,10 +243,48 @@ def _serialize_many(db: Session, items: list[Establishment]) -> list[Establishme
     ]
 
 
-# Linhas examinadas por consulta de varredura. Cada bloco e uma faixa do
-# indice (municipality_id, cnpj) com o `@@` avaliado sobre um tsvector ja
-# guardado: dezenas de ms, independente do tamanho da cidade.
+# A cada SCAN_BLOCK linhas examinadas a varredura emite um checkpoint (o ultimo
+# cnpj examinado), que e tambem o cursor para reabrir a chamada se ela cair.
 SCAN_BLOCK = 20_000
+
+# Os resultados saem em lotes: assim que juntam SCAN_FLUSH_HITS, ou passa
+# SCAN_FLUSH_SECONDS desde o primeiro do lote, ou chega um checkpoint. Lote e nao
+# linha a linha porque serializar uma empresa custa 3 consultas auxiliares
+# (CNAEs secundarios, descricoes, enderecos), que em lote saem uma vez so.
+SCAN_FLUSH_HITS = 25
+SCAN_FLUSH_SECONDS = 1.0
+
+# Linhas por FETCH do cursor. O `statement_timeout` vale POR FETCH, e um FETCH
+# so volta quando junta esse tanto de linhas emitidas (resultado ou checkpoint):
+# pequeno para nenhum FETCH esperar muitos blocos.
+SCAN_FETCH_SIZE = 10
+
+# Uma unica consulta por cidade, lida por cursor do lado do servidor. O indice
+# (municipality_id, cnpj) entrega as linhas ja em ordem de cnpj, entao o
+# row_number() e o filtro rodam em fluxo: o primeiro resultado sai antes de a
+# cidade terminar de ser lida. So saem as linhas que casam e uma a cada
+# SCAN_BLOCK (o checkpoint). O ORDER BY de fora so garante a ordem, sem sort
+# extra (a janela ja entrega ordenado).
+SCAN_SQL = """
+WITH q AS MATERIALIZED (
+    SELECT CASE WHEN %(q)s = '' THEN NULL
+                ELSE websearch_to_tsquery('portuguese', f_unaccent(%(q)s)) END AS tsq
+)
+SELECT t.cnpj, t.hit, t.rn FROM (
+    SELECT s.cnpj,
+           (q.tsq IS NULL OR s.doc @@ q.tsq)
+             AND (NOT %(cell)s OR s.has_cellphone)
+             AND (NOT %(mail)s OR s.has_email)
+             AND (%(mei)s IS NULL OR s.is_mei = %(mei)s)
+             AND (%(simples)s IS NULL OR s.is_simples = %(simples)s)
+             AND (%(hq)s IS NULL OR s.is_headquarters = %(hq)s) AS hit,
+           row_number() OVER (ORDER BY s.cnpj) AS rn
+    FROM establishment_search s CROSS JOIN q
+    WHERE s.municipality_id = %(place)s AND s.cnpj > %(after)s
+) t
+WHERE t.hit OR t.rn %% %(block)s = 0
+ORDER BY t.cnpj
+"""
 
 
 def _scan_place(db: Session, municipality_code: str) -> int:
@@ -272,7 +311,75 @@ def _parse_scan_cursor(cursor: str | None) -> int:
         raise HTTPException(422, "Cursor inválido.") from exc
 
 
-@router.get("/scan", response_model=EstablishmentScanPage)
+def _ndjson(event: dict) -> str:
+    return json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def _hits_event(db: Session, cnpjs: list[int]) -> dict:
+    by_cnpj = {e.cnpj: e for e in db.query(Establishment).filter(Establishment.cnpj.in_(cnpjs)).all()}
+    rows = [by_cnpj[c] for c in cnpjs if c in by_cnpj]
+    return {
+        "type": "hits",
+        "data": [item.model_dump(mode="json") for item in _serialize_many(db, rows)],
+        "cursor": str(cnpjs[-1]),
+    }
+
+
+def _scan_events(place: int, after: int, limit: int, params: dict):
+    """Gera as linhas NDJSON da varredura de uma cidade.
+
+    A sessao e propria do gerador: o `get_db` da rota fecharia antes de a
+    resposta em fluxo terminar de ser lida.
+    """
+    db = ApiSessionLocal()
+    try:
+        cur = db.connection().connection.cursor(name="establishment_scan")
+        cur.itersize = SCAN_FETCH_SIZE
+        cur.execute(SCAN_SQL, {**params, "place": place, "after": after, "block": SCAN_BLOCK})
+
+        buffer: list[int] = []
+        buffered_at = 0.0
+        cursor = after
+        emitted = 0
+
+        for cnpj, hit, rn in cur:
+            if hit:
+                if not buffer:
+                    buffered_at = time.monotonic()
+                buffer.append(cnpj)
+                emitted += 1
+
+            reached = emitted >= limit
+            block_end = rn % SCAN_BLOCK == 0
+
+            if buffer and (
+                reached
+                or block_end
+                or len(buffer) >= SCAN_FLUSH_HITS
+                or time.monotonic() - buffered_at >= SCAN_FLUSH_SECONDS
+            ):
+                yield _ndjson(_hits_event(db, buffer))
+                cursor = buffer[-1]
+                buffer = []
+
+            if reached:
+                # O cursor para no ultimo resultado devolvido: nada depois
+                # dele foi entregue, entao reabrir daqui nao perde linha.
+                yield _ndjson({"type": "done", "cursor": str(cursor), "exhausted": False})
+                return
+
+            if block_end:
+                cursor = cnpj
+                yield _ndjson({"type": "checkpoint", "cursor": str(cnpj), "examined": SCAN_BLOCK})
+
+        if buffer:
+            yield _ndjson(_hits_event(db, buffer))
+        yield _ndjson({"type": "done", "cursor": None, "exhausted": True})
+    finally:
+        db.close()
+
+
+@router.get("/scan")
 def scan(
     q: str | None = Query(
         None,
@@ -289,112 +396,38 @@ def scan(
     is_headquarters: bool | None = Query(None),
     only_with_cellphone: bool = Query(True),
     only_with_email: bool = Query(False),
-    cursor: str | None = Query(None, description="`next_cursor` da resposta anterior."),
-    limit: int = Query(50, ge=1, le=200, description="Máximo de empresas nesta resposta."),
-    budget_ms: int = Query(
-        3000, ge=100, le=285_000,
-        description="Tempo máximo de varredura. A chamada volta antes se juntar `limit` empresas. "
-                    "O teto fica abaixo dos 5 minutos de `APP_API_STATEMENT_TIMEOUT_MS`.",
-    ),
-    db: Session = Depends(get_db),
+    cursor: str | None = Query(None, description="Último `cursor` recebido; reabre a varredura dali."),
+    limit: int = Query(50, ge=1, le=1000, description="Máximo de empresas nesta chamada."),
 ):
-    """Varredura incremental e com tempo limitado de UMA cidade.
+    """Varredura de UMA cidade, em fluxo NDJSON (`application/x-ndjson`).
 
-    Percorre as empresas da cidade em ordem de `(municipality_id, cnpj)`, em
-    blocos de `SCAN_BLOCK` linhas, aplicando os filtros linha a linha. Para
-    quando juntar `limit` empresas, esgotar `budget_ms` ou acabar a cidade, e
-    devolve `next_cursor` (o ultimo cnpj examinado) para continuar de onde
-    parou; `exhausted=True` quando a cidade acabou.
+    Cada linha e um evento:
 
-    Um estado e varrido pelo cliente, cidade por cidade: cada chamada mexe so
-    nas linhas de uma cidade, entao o custo por requisicao e limitado.
+    - `{"type":"hits","data":[...],"cursor":"<cnpj>"}`: empresas que casaram,
+      assim que o banco as acha (em lotes pequenos).
+    - `{"type":"checkpoint","cursor":"<cnpj>","examined":20000}`: um bloco
+      inteiro de 20.000 linhas examinado; `cursor` e o ultimo cnpj dele.
+    - `{"type":"done","cursor":"<cnpj>"|null,"exhausted":bool}`: fim. `exhausted`
+      e true quando a cidade acabou; senao a chamada parou no `limit`.
+
+    O `cursor` do ultimo evento recebido reabre a varredura de onde parou
+    (`?cursor=`), entao uma conexao que caia no meio nao perde nem repete
+    trabalho alem do ultimo bloco. Um stream que termina sem `done` caiu.
     """
-    place = _scan_place(db, municipality_code)
+    with ApiSessionLocal() as db:
+        place = _scan_place(db, municipality_code)
     after = _parse_scan_cursor(cursor)
 
-    text_query = (q or "").strip()
-
-    deadline = time.monotonic() + budget_ms / 1000
-    found: list[int] = []
-    examined = 0
-    exhausted = False
-
-    while len(found) < limit:
-        block = db.execute(
-            text(
-                """
-                WITH chunk AS MATERIALIZED (
-                    SELECT s.* FROM establishment_search s
-                    WHERE s.municipality_id = :place AND s.cnpj > :after
-                    ORDER BY s.cnpj LIMIT :block
-                ), q AS (
-                    SELECT CASE WHEN :q = '' THEN NULL
-                                ELSE websearch_to_tsquery('portuguese', f_unaccent(:q)) END AS tsq
-                )
-                SELECT
-                    (SELECT count(*) FROM chunk) AS n,
-                    (SELECT max(cnpj) FROM chunk) AS last_cnpj,
-                    coalesce((
-                        SELECT array_agg(c.cnpj ORDER BY c.cnpj)
-                        FROM chunk c, q
-                        WHERE (q.tsq IS NULL OR c.doc @@ q.tsq)
-                          AND (NOT :cell OR c.has_cellphone)
-                          AND (NOT :mail OR c.has_email)
-                          AND (CAST(:mei AS boolean) IS NULL OR c.is_mei = CAST(:mei AS boolean))
-                          AND (CAST(:simples AS boolean) IS NULL OR c.is_simples = CAST(:simples AS boolean))
-                          AND (CAST(:hq AS boolean) IS NULL OR c.is_headquarters = CAST(:hq AS boolean))
-                    ), '{}') AS hits
-                """
-            ),
-            {
-                "place": place,
-                "after": after,
-                "block": SCAN_BLOCK,
-                "q": text_query,
-                "cell": only_with_cellphone,
-                "mail": only_with_email,
-                "mei": is_mei,
-                "simples": is_simples,
-                "hq": is_headquarters,
-            },
-        ).mappings().one()
-
-        examined += block["n"]
-        hits: list[int] = list(block["hits"])
-        room = limit - len(found)
-
-        if len(hits) > room:
-            # Passou do limite no meio do bloco: o cursor para no ultimo item
-            # devolvido, entao o resto do bloco e reavaliado na proxima chamada.
-            found.extend(hits[:room])
-            after = hits[room - 1]
-            break
-
-        found.extend(hits)
-
-        if block["n"] < SCAN_BLOCK:
-            exhausted = True
-            break
-
-        after = block["last_cnpj"]
-
-        if time.monotonic() >= deadline:
-            break
-
-    next_cursor = None if exhausted else str(after)
-
-    rows = []
-    if found:
-        by_cnpj = {
-            e.cnpj: e for e in db.query(Establishment).filter(Establishment.cnpj.in_(found)).all()
-        }
-        rows = [by_cnpj[c] for c in found if c in by_cnpj]
-
-    return EstablishmentScanPage(
-        data=_serialize_many(db, rows),
-        examined=examined,
-        next_cursor=next_cursor,
-        exhausted=exhausted,
+    params = {
+        "q": (q or "").strip(),
+        "cell": only_with_cellphone,
+        "mail": only_with_email,
+        "mei": is_mei,
+        "simples": is_simples,
+        "hq": is_headquarters,
+    }
+    return StreamingResponse(
+        _scan_events(place, after, limit, params), media_type="application/x-ndjson"
     )
 
 

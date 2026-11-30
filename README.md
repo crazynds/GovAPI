@@ -394,24 +394,29 @@ GET /partners/search?name=SILVA&limit=25&cursor=eyJ2IjoxLCJrIjpb...
 
 Keep following `next_cursor` until it comes back `null` — that's the last page.
 
-`/establishments/scan` is the exception: it is a **time-boxed scan** with an opaque cursor.
+`/establishments/scan` is the exception: it **streams** (`application/x-ndjson`, one JSON event
+per line) and resumes from a cursor.
 
 ```
 GET /establishments/scan?q=clinica%20odontologica&municipality_code=4106902&limit=50
-{ "data": [...], "examined": 40000, "next_cursor": "56789", "exhausted": false }
-
-GET /establishments/scan?q=clinica%20odontologica&municipality_code=4106902&limit=50&cursor=56789
+{"type":"hits","data":[{...},{...}],"cursor":"123456"}
+{"type":"checkpoint","cursor":"130000","examined":20000}
+{"type":"hits","data":[{...}],"cursor":"151234"}
+{"type":"done","cursor":"151234","exhausted":false}
 ```
+
+- `hits`: companies that matched, sent in small batches as the database finds them.
+- `checkpoint`: a whole block of 20,000 rows was examined; `cursor` is that block's last `cnpj`.
+- `done`: `exhausted=true` means the city is finished (`cursor` is `null`); otherwise the call
+  stopped at `limit`. A stream that ends **without** `done` was cut.
+
+`limit` is always applied (default 50, max 1000). The `cursor` of the last event received
+reopens the scan from where it stopped (`&cursor=151234`), so a dropped connection costs at most
+the last block.
 
 It scans **one city per call** (`municipality_code` is required and single). To search a state,
 the client walks the cities itself (`/municipalities/search?uf=PR&limit=1000` lists them), which
 keeps every request small.
-
-Each call examines blocks of companies (in `(municipality_id, cnpj)` order) against the
-`establishment_search` full-text column until it has `limit` matches or `budget_ms` runs out,
-then returns where it stopped. `data` may be empty while `exhausted` is still `false`; keep
-calling with `next_cursor` until `exhausted` is `true`. A response never depends on how big the
-slice is, so it can't time out.
 
 There is deliberately **no `total` and no page count**. Producing them means running a
 `count()` over the whole result set on every request, which on a 70M+ row table costs the
@@ -443,10 +448,12 @@ company has one row there with a `tsvector` of its legal name, trade name and th
 of **all** its CNAEs (main and secondary), so a caller never has to know CNAE codes. It's built
 once per import (end of `_build_final_table`) or on demand with `build-search-index`.
 
-The scan walks the companies of **one city**, in `(municipality_id, cnpj)` order, in blocks of
-20,000 rows, evaluating the text match per row. A state search is the client's job: it calls the
-scan city by city and can report progress itself. No GIN index: a GIN over tens of millions of documents would cost tens of GB and hours per import,
-and the bounded scan already covers the case.
+The scan runs **one query per city** through a server-side cursor: the `(municipality_id, cnpj)`
+index hands the rows over already in `cnpj` order, so the text match and a `row_number()` run as
+a stream and the first match leaves before the city is fully read. A state search is the
+client's job: it calls the scan city by city and can report progress itself. No GIN index: a GIN
+over tens of millions of documents would cost tens of GB and hours per import, and the scan
+already covers the case.
 
 `establishment_cnaes` (one row per company and CNAE) is only read by primary key, to list the
 secondary CNAEs of a page of results. `establishments.main_cnae` tells main from secondary on the
@@ -470,7 +477,7 @@ arbitrary slice.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **One city per call**: `municipality_code` (7-digit IBGE) is required. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Time-boxed (`budget_ms`) and resumable via `cursor`; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
+| `GET` | `/establishments/scan` | Search companies by free text (`q`), matched against company name, trade name and the descriptions of all their CNAEs (`establishment_search`, rebuilt by the import or `build-search-index`). **One city per call**: `municipality_code` (7-digit IBGE) is required. Other filters: `is_mei`, `is_simples`, `is_headquarters`, `only_with_cellphone` (default `true`), `only_with_email`. Streams NDJSON events and resumes via `cursor`; `limit` always applies; see [Pagination](#pagination). Results include CNAE, legal-nature, and deregistration-reason descriptions, plus labels for company size and registration status. |
 | `GET` | `/establishments/by-cnpj` | Look up specific companies by CNPJ (`cnpjs=...`, repeatable). Accepts punctuation, a full CNPJ, or just the 8-position root. |
 | `GET` | `/cnaes/search-by-description` | Search CNAE codes by description (`words=...`, repeatable). |
 | `GET` | `/cnaes/codes` | List all CNAE codes. |
