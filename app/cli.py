@@ -248,20 +248,33 @@ IMPORT_ALL_PHASES = ["municipalities", "ceps", "ceps_osm", "cnpj", "ibge", "muni
 
 
 @cli.command("build-search-index")
-def build_search_index_command():
+def build_search_index_command(
+    scratch_tablespace: str = typer.Option(
+        None,
+        "--scratch-tablespace",
+        help="Tablespace em disco rápido para os temporários e a tabela em construção "
+        "(a tabela volta ao tablespace padrão no fim). Ex.: nvme.",
+    ),
+):
     """
     Reconstrói `establishment_search` (razão social + fantasia + descrição dos
     CNAEs, em tsvector) a partir do que já está em `establishments`. Não baixa
-    nada e não exige reimportar a Receita; roda também no fim do `import`.
+    nada e não exige reimportar a Receita.
+
+    É um passo À PARTE do `import-all`: rode-o depois que o import terminar. Se
+    ele falhar ou demorar, nada do import é afetado.
     """
+    from app.importer.lock import acquire_import_lock
     from app.search_index import build_search_table
 
-    db = SessionLocal()
     try:
-        build_search_table(db)
-        typer.echo("establishment_search reconstruída.")
-    finally:
-        db.close()
+        acquire_import_lock()
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+
+    build_search_table(scratch_tablespace)
+    typer.echo("establishment_search reconstruída.")
 
 
 @cli.command("import-all")

@@ -318,10 +318,9 @@ class ImportPipeline:
 
         if self.run_build:
             _build_final_table(main_db, progress, self.period, self.display)
-            # Depende de establishments/establishment_cnaes ja trocados.
-            from app.search_index import build_search_table
-
-            build_search_table(main_db)
+            # A busca (`establishment_search`) NAO e montada aqui: e um passo a
+            # parte (`build-search-index`), porque leva horas e uma falha dela
+            # nao pode derrubar a fase do CNPJ ja concluida.
 
         _set_run(progress, period=self.period, status="success", message="importação concluída")
 
