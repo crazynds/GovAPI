@@ -46,6 +46,7 @@ from app.db import Base, SessionLocal
 from app.importer import client
 from app.importer import municipalities as municipalities_bootstrap
 from app.importer.csv_reader import read_csv
+from app.importer.lock import acquire_import_lock
 from app.importer.progress import ProgressDisplay, human_bytes, log_through
 from app.importer.rows import GROUP_SPECS, Counters
 from app.models import (
@@ -598,6 +599,10 @@ def _drain(q: queue.Queue) -> None:
 
 
 def run_import(period: str | None = None, only: list[str] | None = None) -> None:
+    # Cobre tambem o `import-cnpj` chamado direto (o import-all ja segura a
+    # trava; a chamada e idempotente no mesmo processo).
+    acquire_import_lock()
+
     resolved_period = period or client.discover_latest_period()
     groups = [g for g in GROUPS if not only or g in only]
     run_build = not only or "build" in only

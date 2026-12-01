@@ -39,8 +39,13 @@ class Settings(BaseSettings):
     # INDEX dos indices adiados correm risco de estourar o limite e derramar
     # em disco, que e ordens de magnitude mais lento que ficar em RAM. Suba
     # via APP_BUILD_WORK_MEM_MB se a maquina tiver RAM sobrando.
-    build_work_mem_mb: int = 512
-    build_maintenance_work_mem_mb: int = 1024
+    #
+    # Dimensionado para 12 GB de RAM com shared_buffers de 3 GB: cada nodo de
+    # hash pode usar work_mem x hash_mem_multiplier (2) = 6 GB, perto do que a
+    # hash de `companies` precisa. Em maquina menor, REDUZA (8 GB: 1024) -- o
+    # estouro de RAM mata o Postgres, bem pior que derramar em disco.
+    build_work_mem_mb: int = 3072
+    build_maintenance_work_mem_mb: int = 2048
 
     # Teto de tempo (ms) de qualquer comando SQL disparado por uma requisicao
     # da API. Sem ele, uma consulta cujo cliente ja desistiu (timeout HTTP)

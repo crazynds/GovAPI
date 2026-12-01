@@ -304,6 +304,16 @@ def import_all():
     Use os comandos individuais se só precisar atualizar uma das bases -- mas
     respeite a ordem acima ao encadeá-los.
     """
+    from app.importer.lock import acquire_import_lock
+
+    # Antes de qualquer escrita: um segundo import-all aborta aqui, em vez de
+    # competir com o primeiro (ver app/importer/lock.py).
+    try:
+        acquire_import_lock()
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+
     db = SessionLocal()
     try:
         run = db.get(ImportRun, 1)
